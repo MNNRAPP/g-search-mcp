@@ -1,5 +1,12 @@
 import { MultiSearchResponse, SearchOptions } from "../types/index.js";
-import { multiGoogleSearch } from "../services/googleSearch.js";
+import {
+  assertSearchBounds,
+  DEFAULT_TIMEOUT_MS,
+  MAX_QUERIES,
+  MAX_QUERY_LENGTH,
+  MAX_TIMEOUT_MS,
+  multiGoogleSearch,
+} from "../services/googleSearch.js";
 import { isDebugMode } from "../index.js";
 import { logger } from "../utils/logger.js";
 
@@ -15,9 +22,12 @@ export const searchGoogleTool = {
       queries: {
         type: "array",
         items: {
-          type: "string"
+          type: "string",
+          maxLength: MAX_QUERY_LENGTH
         },
-        description: "Array of search queries to perform",
+        minItems: 1,
+        maxItems: MAX_QUERIES,
+        description: `Array of search queries to perform (at most ${MAX_QUERIES})`,
       },
       limit: {
         type: "number",
@@ -26,8 +36,9 @@ export const searchGoogleTool = {
       },
       timeout: {
         type: "number",
+        maximum: MAX_TIMEOUT_MS,
         description:
-          "Page loading timeout in milliseconds (default: 60000)",
+          `Page loading timeout in milliseconds (default: ${DEFAULT_TIMEOUT_MS}, maximum: ${MAX_TIMEOUT_MS})`,
       },
       noSaveState: {
         type: "boolean",
@@ -54,15 +65,18 @@ export const searchGoogleTool = {
  */
 export async function searchGoogle(args: any) {
   const queries = args?.queries || [];
-  
-  if (!Array.isArray(queries) || queries.length === 0) {
-    logger.error(`[Error] At least one search query is required`);
-    throw new Error("At least one search query is required");
+  const timeout = Number(args?.timeout) || DEFAULT_TIMEOUT_MS;
+
+  try {
+    assertSearchBounds(queries, timeout);
+  } catch (error) {
+    logger.error(`[Error] ${error instanceof Error ? error.message : error}`);
+    throw error;
   }
 
   const options: SearchOptions = {
     limit: Number(args?.limit) || 10,
-    timeout: Number(args?.timeout) || 60000,
+    timeout,
     noSaveState: args?.noSaveState === true,
     locale: String(args?.locale || "en-US"),
     debug: args?.debug !== undefined ? args?.debug : isDebugMode // Use tool param if provided, otherwise use command line flag
