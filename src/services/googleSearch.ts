@@ -21,6 +21,52 @@ interface SavedState {
   googleDomain?: string;
 }
 
+// The only origins the browser may be sent to. A googleDomain read from a
+// fingerprint file is untrusted and is used only if it matches one exactly.
+const GOOGLE_DOMAINS: readonly string[] = [
+  "https://www.google.com",
+  "https://www.google.co.uk",
+  "https://www.google.ca",
+  "https://www.google.com.au",
+];
+
+// Browser state lives in a per-user directory rather than the process
+// working directory, which other parties may be able to write to.
+export const DEFAULT_STATE_DIR = path.join(os.homedir(), ".g-search-mcp");
+
+// Must not disable web security, site isolation, or the sandbox: pages loaded
+// here are remote content and must stay confined to their own origin.
+const CHROMIUM_ARGS = [
+  "--disable-blink-features=AutomationControlled",
+  "--disable-dev-shm-usage",
+  "--disable-accelerated-2d-canvas",
+  "--no-first-run",
+  "--disable-gpu",
+  "--hide-scrollbars",
+  "--mute-audio",
+  "--disable-background-networking",
+  "--disable-background-timer-throttling",
+  "--disable-backgrounding-occluded-windows",
+  "--disable-breakpad",
+  "--disable-component-extensions-with-background-pages",
+  "--disable-extensions",
+  "--disable-features=TranslateUI",
+  "--disable-ipc-flooding-protection",
+  "--disable-renderer-backgrounding",
+  "--force-color-profile=srgb",
+  "--metrics-recording-only",
+];
+
+function launchBrowser(headless: boolean, timeout?: number): Promise<Browser> {
+  return chromium.launch({
+    headless,
+    timeout,
+    chromiumSandbox: true,
+    args: CHROMIUM_ARGS,
+    ignoreDefaultArgs: ["--enable-automation"],
+  });
+}
+
 /**
  * Get the host machine's actual configuration
  * @param userLocale User specified locale (if any)
@@ -112,7 +158,7 @@ export async function googleSearch(
   const {
     limit = 10,
     timeout = 60000,
-    stateFile = "./browser-state.json",
+    stateFile = path.join(DEFAULT_STATE_DIR, "browser-state.json"),
     noSaveState = false,
     locale = "en-US", // Default to English
   } = options;
@@ -168,14 +214,6 @@ export async function googleSearch(
     "Asia/Tokyo",
   ];
 
-  // Google domain list
-  const googleDomains = [
-    "https://www.google.com",
-    "https://www.google.co.uk",
-    "https://www.google.ca",
-    "https://www.google.com.au",
-  ];
-
   // Get random device config or use saved config
   const getDeviceConfig = (): [string, any] => {
     if (
@@ -215,38 +253,7 @@ export async function googleSearch(
       );
 
       // Initialize browser with more parameters to avoid detection
-      browser = await chromium.launch({
-        headless,
-        timeout: timeout * 2, // Increase browser launch timeout
-        args: [
-          "--disable-blink-features=AutomationControlled",
-          "--disable-features=IsolateOrigins,site-per-process",
-          "--disable-site-isolation-trials",
-          "--disable-web-security",
-          "--no-sandbox",
-          "--disable-setuid-sandbox",
-          "--disable-dev-shm-usage",
-          "--disable-accelerated-2d-canvas",
-          "--no-first-run",
-          "--no-zygote",
-          "--disable-gpu",
-          "--hide-scrollbars",
-          "--mute-audio",
-          "--disable-background-networking",
-          "--disable-background-timer-throttling",
-          "--disable-backgrounding-occluded-windows",
-          "--disable-breakpad",
-          "--disable-component-extensions-with-background-pages",
-          "--disable-extensions",
-          "--disable-features=TranslateUI",
-          "--disable-ipc-flooding-protection",
-          "--disable-renderer-backgrounding",
-          "--enable-features=NetworkService,NetworkServiceInProcess",
-          "--force-color-profile=srgb",
-          "--metrics-recording-only",
-        ],
-        ignoreDefaultArgs: ["--enable-automation"],
-      });
+      browser = await launchBrowser(headless, timeout * 2);
 
       logger.info("[GoogleSearch] Browser launched successfully!");
     }
@@ -369,12 +376,18 @@ export async function googleSearch(
     try {
       // Use saved Google domain or randomly select one
       let selectedDomain: string;
-      if (savedState.googleDomain) {
-        selectedDomain = savedState.googleDomain;
+      const savedDomain = GOOGLE_DOMAINS.find(
+        (domain) => domain === savedState.googleDomain
+      );
+      if (savedDomain) {
+        selectedDomain = savedDomain;
         logger.info(`[GoogleSearch] Using saved Google domain: ${selectedDomain}`);
       } else {
+        if (savedState.googleDomain !== undefined) {
+          logger.warn("[GoogleSearch] Ignoring saved Google domain that is not an allowed Google origin");
+        }
         selectedDomain =
-          googleDomains[Math.floor(Math.random() * googleDomains.length)];
+          GOOGLE_DOMAINS[Math.floor(Math.random() * GOOGLE_DOMAINS.length)];
         // Save selected domain
         savedState.googleDomain = selectedDomain;
         logger.info(`[GoogleSearch] Randomly selected Google domain: ${selectedDomain}`);
@@ -418,39 +431,7 @@ export async function googleSearch(
               "[GoogleSearch] CAPTCHA detected with external browser instance, creating new browser instance..."
             );
             // Create a new browser instance, no longer use the externally provided one
-            const newBrowser = await chromium.launch({
-              headless: false, // Use non-headless mode
-              timeout: timeout * 2,
-              args: [
-                "--disable-blink-features=AutomationControlled",
-                // Other args same as original
-                "--disable-features=IsolateOrigins,site-per-process",
-                "--disable-site-isolation-trials",
-                "--disable-web-security",
-                "--no-sandbox",
-                "--disable-setuid-sandbox",
-                "--disable-dev-shm-usage",
-                "--disable-accelerated-2d-canvas",
-                "--no-first-run",
-                "--no-zygote",
-                "--disable-gpu",
-                "--hide-scrollbars",
-                "--mute-audio",
-                "--disable-background-networking",
-                "--disable-background-timer-throttling",
-                "--disable-backgrounding-occluded-windows",
-                "--disable-breakpad",
-                "--disable-component-extensions-with-background-pages",
-                "--disable-extensions",
-                "--disable-features=TranslateUI",
-                "--disable-ipc-flooding-protection",
-                "--disable-renderer-backgrounding",
-                "--enable-features=NetworkService,NetworkServiceInProcess",
-                "--force-color-profile=srgb",
-                "--metrics-recording-only",
-              ],
-              ignoreDefaultArgs: ["--enable-automation"],
-            });
+            const newBrowser = await launchBrowser(false, timeout * 2);
 
             // Use new browser instance to perform search
             try {
@@ -554,39 +535,7 @@ export async function googleSearch(
               "[GoogleSearch] CAPTCHA detected after search with external browser instance, creating new browser instance..."
             );
             // Create a new browser instance, no longer use the externally provided one
-            const newBrowser = await chromium.launch({
-              headless: false, // Use non-headless mode
-              timeout: timeout * 2,
-              args: [
-                "--disable-blink-features=AutomationControlled",
-                // Other args same as original
-                "--disable-features=IsolateOrigins,site-per-process",
-                "--disable-site-isolation-trials",
-                "--disable-web-security",
-                "--no-sandbox",
-                "--disable-setuid-sandbox",
-                "--disable-dev-shm-usage",
-                "--disable-accelerated-2d-canvas",
-                "--no-first-run",
-                "--no-zygote",
-                "--disable-gpu",
-                "--hide-scrollbars",
-                "--mute-audio",
-                "--disable-background-networking",
-                "--disable-background-timer-throttling",
-                "--disable-backgrounding-occluded-windows",
-                "--disable-breakpad",
-                "--disable-component-extensions-with-background-pages",
-                "--disable-extensions",
-                "--disable-features=TranslateUI",
-                "--disable-ipc-flooding-protection",
-                "--disable-renderer-backgrounding",
-                "--enable-features=NetworkService,NetworkServiceInProcess",
-                "--force-color-profile=srgb",
-                "--metrics-recording-only",
-              ],
-              ignoreDefaultArgs: ["--enable-automation"],
-            });
+            const newBrowser = await launchBrowser(false, timeout * 2);
 
             // Use new browser instance to perform search
             try {
@@ -675,39 +624,7 @@ export async function googleSearch(
                 "[GoogleSearch] CAPTCHA detected while waiting for results with external browser instance, creating new browser instance..."
               );
               // Create a new browser instance, no longer use the externally provided one
-              const newBrowser = await chromium.launch({
-                headless: false, // Use non-headless mode
-                timeout: timeout * 2,
-                args: [
-                  "--disable-blink-features=AutomationControlled",
-                  // Other args same as original
-                  "--disable-features=IsolateOrigins,site-per-process",
-                  "--disable-site-isolation-trials",
-                  "--disable-web-security",
-                  "--no-sandbox",
-                  "--disable-setuid-sandbox",
-                  "--disable-dev-shm-usage",
-                  "--disable-accelerated-2d-canvas",
-                  "--no-first-run",
-                  "--no-zygote",
-                  "--disable-gpu",
-                  "--hide-scrollbars",
-                  "--mute-audio",
-                  "--disable-background-networking",
-                  "--disable-background-timer-throttling",
-                  "--disable-backgrounding-occluded-windows",
-                  "--disable-breakpad",
-                  "--disable-component-extensions-with-background-pages",
-                  "--disable-extensions",
-                  "--disable-features=TranslateUI",
-                  "--disable-ipc-flooding-protection",
-                  "--disable-renderer-backgrounding",
-                  "--enable-features=NetworkService,NetworkServiceInProcess",
-                  "--force-color-profile=srgb",
-                  "--metrics-recording-only",
-                ],
-                ignoreDefaultArgs: ["--enable-automation"],
-              });
+              const newBrowser = await launchBrowser(false, timeout * 2);
 
               // Use new browser instance to perform search
               try {
@@ -904,7 +821,7 @@ export async function googleSearch(
           // Ensure directory exists
           const stateDir = path.dirname(stateFile);
           if (!fs.existsSync(stateDir)) {
-            fs.mkdirSync(stateDir, { recursive: true });
+            fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
           }
 
           // Save state
@@ -951,7 +868,7 @@ export async function googleSearch(
           logger.info(`[GoogleSearch] Saving browser state after error...`);
           const stateDir = path.dirname(stateFile);
           if (!fs.existsSync(stateDir)) {
-            fs.mkdirSync(stateDir, { recursive: true });
+            fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
           }
           await context.storageState({ path: stateFile });
 
@@ -1016,37 +933,7 @@ export async function multiGoogleSearch(
   logger.info(`[MultiSearch] Starting multiple searches for ${queries.length} queries...`);
   
   // Launch a single browser instance for all searches
-  const browser = await chromium.launch({
-    headless: !options.debug,
-    args: [
-      "--disable-blink-features=AutomationControlled",
-      "--disable-features=IsolateOrigins,site-per-process",
-      "--disable-site-isolation-trials",
-      "--disable-web-security",
-      "--no-sandbox",
-      "--disable-setuid-sandbox",
-      "--disable-dev-shm-usage",
-      "--disable-accelerated-2d-canvas",
-      "--no-first-run",
-      "--no-zygote",
-      "--disable-gpu",
-      "--hide-scrollbars",
-      "--mute-audio",
-      "--disable-background-networking",
-      "--disable-background-timer-throttling",
-      "--disable-backgrounding-occluded-windows",
-      "--disable-breakpad",
-      "--disable-component-extensions-with-background-pages",
-      "--disable-extensions",
-      "--disable-features=TranslateUI",
-      "--disable-ipc-flooding-protection",
-      "--disable-renderer-backgrounding",
-      "--enable-features=NetworkService,NetworkServiceInProcess",
-      "--force-color-profile=srgb",
-      "--metrics-recording-only",
-    ],
-    ignoreDefaultArgs: ["--enable-automation"],
-  });
+  const browser = await launchBrowser(!options.debug);
 
   try {
     // Create a unique state file for each query to avoid conflicts
@@ -1056,7 +943,7 @@ export async function multiGoogleSearch(
           ...options,
           stateFile: options.stateFile 
             ? `${options.stateFile}-${index}`
-            : `./browser-state-${index}.json`,
+            : path.join(DEFAULT_STATE_DIR, `browser-state-${index}.json`),
         };
         
         logger.info(`[MultiSearch] Starting search #${index + 1} for query: "${query}"`);
