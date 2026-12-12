@@ -67,7 +67,7 @@ Windows: `%APPDATA%/Claude/claude_desktop_config.json`
     - `queries`: Array of search queries to execute (required parameter)
     - `limit`: Maximum number of results to return per query, default is 10
     - `timeout`: Page loading timeout in milliseconds, default is 60000 (60 seconds)
-    - `noSaveState`: Whether to avoid saving browser state, default is false
+    - `noSaveState`: Whether to avoid saving browser state, default is false. Browser state is stored in `~/.g-search-mcp` and signed with a per-user key; state files the tool did not write are ignored
     - `locale`: Locale setting for search results, default is en-US
     - `debug`: Whether to enable debug mode (showing browser window), overrides the --debug flag in command line
 
