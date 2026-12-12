@@ -111,11 +111,19 @@ export async function googleSearch(
   // Set default options
   const {
     limit = 10,
-    timeout = 60000,
     stateFile = "./browser-state.json",
     noSaveState = false,
     locale = "en-US", // Default to English
   } = options;
+
+  if (query.length > MAX_QUERY_LENGTH) {
+    throw new Error(`Each search query must be at most ${MAX_QUERY_LENGTH} characters`);
+  }
+  const requestedTimeout = Number(options.timeout);
+  const timeout =
+    Number.isFinite(requestedTimeout) && requestedTimeout > 0
+      ? Math.min(requestedTimeout, MAX_TIMEOUT_MS)
+      : DEFAULT_TIMEOUT_MS;
 
   // Always use headless mode unless debug is enabled
   let useHeadless = !options.debug;
@@ -999,8 +1007,75 @@ export async function googleSearch(
   return performSearch(useHeadless);
 }
 
+export const MAX_QUERIES = 10;
+export const MAX_QUERY_LENGTH = 2000;
+export const MAX_TIMEOUT_MS = 5 * 60 * 1000;
+export const DEFAULT_TIMEOUT_MS = 60000;
+// Pages open at once within one multi-search.
+export const MAX_CONCURRENT_SEARCHES = 3;
+// Browser instances open at once across all concurrent tool calls.
+const MAX_ACTIVE_BROWSERS = 1;
+
 /**
- * Perform multiple Google searches in parallel
+ * Throws unless the request is within the limits that keep one call from
+ * exhausting the machine. Must run before any browser or file is created.
+ */
+export function assertSearchBounds(
+  queries: unknown,
+  timeout: unknown
+): asserts queries is string[] {
+  if (!Array.isArray(queries) || queries.length === 0) {
+    throw new Error("At least one search query is required");
+  }
+  if (queries.length > MAX_QUERIES) {
+    throw new Error(`At most ${MAX_QUERIES} search queries are allowed per call`);
+  }
+  for (const query of queries) {
+    if (typeof query !== "string" || query.length === 0) {
+      throw new Error("Each search query must be a non-empty string");
+    }
+    if (query.length > MAX_QUERY_LENGTH) {
+      throw new Error(`Each search query must be at most ${MAX_QUERY_LENGTH} characters`);
+    }
+  }
+  if (
+    timeout !== undefined &&
+    (typeof timeout !== "number" ||
+      !Number.isFinite(timeout) ||
+      timeout <= 0 ||
+      timeout > MAX_TIMEOUT_MS)
+  ) {
+    throw new Error(`Timeout must be a positive number of at most ${MAX_TIMEOUT_MS} milliseconds`);
+  }
+}
+
+function createLimiter(max: number) {
+  let active = 0;
+  const waiting: Array<() => void> = [];
+  return async function run<T>(task: () => Promise<T>): Promise<T> {
+    if (active < max) {
+      active++;
+    } else {
+      // The releasing task hands its slot over, so active is not incremented here.
+      await new Promise<void>((resolve) => waiting.push(resolve));
+    }
+    try {
+      return await task();
+    } finally {
+      const next = waiting.shift();
+      if (next) {
+        next();
+      } else {
+        active--;
+      }
+    }
+  };
+}
+
+const runWithBrowserSlot = createLimiter(MAX_ACTIVE_BROWSERS);
+
+/**
+ * Perform multiple Google searches with bounded concurrency
  * @param queries Array of search keywords
  * @param options Search options
  * @returns Array of search results for each query
@@ -1009,10 +1084,15 @@ export async function multiGoogleSearch(
   queries: string[],
   options: SearchOptions = {}
 ): Promise<SearchResponse[]> {
-  if (!queries || queries.length === 0) {
-    throw new Error("At least one search query is required");
-  }
+  assertSearchBounds(queries, options.timeout);
+  const boundedQueries = [...queries];
+  return runWithBrowserSlot(() => runMultiSearch(boundedQueries, options));
+}
 
+async function runMultiSearch(
+  queries: string[],
+  options: SearchOptions
+): Promise<SearchResponse[]> {
   logger.info(`[MultiSearch] Starting multiple searches for ${queries.length} queries...`);
   
   // Launch a single browser instance for all searches
@@ -1049,19 +1129,37 @@ export async function multiGoogleSearch(
   });
 
   try {
-    // Create a unique state file for each query to avoid conflicts
-    const searches = await Promise.all(
-      queries.map((query, index) => {
+    const searches: SearchResponse[] = new Array(queries.length);
+    let nextIndex = 0;
+    let failed = false;
+
+    const worker = async () => {
+      while (!failed && nextIndex < queries.length) {
+        const index = nextIndex++;
+        const query = queries[index];
+        // Create a unique state file for each query to avoid conflicts
         const searchOptions = {
           ...options,
           stateFile: options.stateFile 
             ? `${options.stateFile}-${index}`
             : `./browser-state-${index}.json`,
         };
-        
+
         logger.info(`[MultiSearch] Starting search #${index + 1} for query: "${query}"`);
-        return googleSearch(query, searchOptions, browser);
-      })
+        try {
+          searches[index] = await googleSearch(query, searchOptions, browser);
+        } catch (error) {
+          failed = true;
+          throw error;
+        }
+      }
+    };
+
+    await Promise.all(
+      Array.from(
+        { length: Math.min(MAX_CONCURRENT_SEARCHES, queries.length) },
+        () => worker()
+      )
     );
 
     logger.info(`[MultiSearch] All searches completed successfully`);
