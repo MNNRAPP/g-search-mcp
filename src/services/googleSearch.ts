@@ -1,9 +1,13 @@
 import { chromium, devices, BrowserContextOptions, Browser } from "playwright";
 import { SearchResponse, SearchResult, SearchOptions } from "../types/index.js";
 import { logger } from "../utils/logger.js";
-import * as fs from "fs";
-import * as path from "path";
 import * as os from "os";
+import {
+  StorageState,
+  defaultStateFile,
+  loadTrustedState,
+  saveTrustedState,
+} from "./browserState.js";
 
 // Fingerprint configuration interface
 interface FingerprintConfig {
@@ -112,7 +116,6 @@ export async function googleSearch(
   const {
     limit = 10,
     timeout = 60000,
-    stateFile = "./browser-state.json",
     noSaveState = false,
     locale = "en-US", // Default to English
   } = options;
@@ -122,32 +125,26 @@ export async function googleSearch(
 
   logger.info("[GoogleSearch] Initializing browser...");
 
-  // Check if state file exists
-  let storageState: string | undefined = undefined;
+  let stateFile: string | undefined;
+  try {
+    stateFile = options.stateFile ?? defaultStateFile("browser-state.json");
+  } catch (e) {
+    logger.warn(`[GoogleSearch] Browser state directory unavailable, browser state will not be used: ${e}`);
+  }
+
+  let storageState: StorageState | undefined = undefined;
   let savedState: SavedState = {};
 
-  // Fingerprint file path
-  const fingerprintFile = stateFile.replace(".json", "-fingerprint.json");
-
-  if (fs.existsSync(stateFile)) {
+  const trustedState = stateFile ? loadTrustedState<SavedState>(stateFile) : null;
+  if (trustedState) {
     logger.info(
       `[GoogleSearch] Found browser state file, will use saved browser state to avoid bot detection`
     );
-    storageState = stateFile;
-
-    // Try to load saved fingerprint configuration
-    if (fs.existsSync(fingerprintFile)) {
-      try {
-        const fingerprintData = fs.readFileSync(fingerprintFile, "utf8");
-        savedState = JSON.parse(fingerprintData);
-        logger.info("[GoogleSearch] Loaded saved browser fingerprint configuration");
-      } catch (e) {
-        logger.warn("[GoogleSearch] Cannot load fingerprint file, will create new fingerprint");
-      }
-    }
+    storageState = trustedState.storageState;
+    savedState = trustedState.savedState;
   } else {
     logger.info(
-      `[GoogleSearch] No browser state file found, will create new browser session and fingerprint`
+      `[GoogleSearch] No trusted browser state file found, will create new browser session and fingerprint`
     );
   }
 
@@ -369,7 +366,7 @@ export async function googleSearch(
     try {
       // Use saved Google domain or randomly select one
       let selectedDomain: string;
-      if (savedState.googleDomain) {
+      if (savedState.googleDomain && googleDomains.includes(savedState.googleDomain)) {
         selectedDomain = savedState.googleDomain;
         logger.info(`[GoogleSearch] Using saved Google domain: ${selectedDomain}`);
       } else {
@@ -898,30 +895,10 @@ export async function googleSearch(
 
       try {
         // Save browser state (unless user specified not to)
-        if (!noSaveState) {
+        if (!noSaveState && stateFile) {
           logger.info(`[GoogleSearch] Saving browser state...`);
-
-          // Ensure directory exists
-          const stateDir = path.dirname(stateFile);
-          if (!fs.existsSync(stateDir)) {
-            fs.mkdirSync(stateDir, { recursive: true });
-          }
-
-          // Save state
-          await context.storageState({ path: stateFile });
-          logger.info("[GoogleSearch] Browser state saved successfully!");
-
-          // Save fingerprint config
-          try {
-            fs.writeFileSync(
-              fingerprintFile,
-              JSON.stringify(savedState, null, 2),
-              "utf8"
-            );
-            logger.info(`[GoogleSearch] Fingerprint configuration saved`);
-          } catch (fingerprintError) {
-            logger.error(`[GoogleSearch] Error saving fingerprint configuration: ${fingerprintError}`);
-          }
+          saveTrustedState(stateFile, await context.storageState(), savedState);
+          logger.info("[GoogleSearch] Browser state and fingerprint configuration saved successfully!");
         } else {
           logger.info("[GoogleSearch] Not saving browser state as per user setting");
         }
@@ -947,25 +924,10 @@ export async function googleSearch(
 
       try {
         // Try to save browser state even if error occurs
-        if (!noSaveState) {
+        if (!noSaveState && stateFile) {
           logger.info(`[GoogleSearch] Saving browser state after error...`);
-          const stateDir = path.dirname(stateFile);
-          if (!fs.existsSync(stateDir)) {
-            fs.mkdirSync(stateDir, { recursive: true });
-          }
-          await context.storageState({ path: stateFile });
-
-          // Save fingerprint config
-          try {
-            fs.writeFileSync(
-              fingerprintFile,
-              JSON.stringify(savedState, null, 2),
-              "utf8"
-            );
-            logger.info(`[GoogleSearch] Fingerprint configuration saved after error`);
-          } catch (fingerprintError) {
-            logger.error(`[GoogleSearch] Error saving fingerprint configuration: ${fingerprintError}`);
-          }
+          saveTrustedState(stateFile, await context.storageState(), savedState);
+          logger.info(`[GoogleSearch] Browser state and fingerprint configuration saved after error`);
         }
       } catch (stateError) {
         logger.error(`[GoogleSearch] Error saving browser state: ${stateError}`);
@@ -1052,11 +1014,17 @@ export async function multiGoogleSearch(
     // Create a unique state file for each query to avoid conflicts
     const searches = await Promise.all(
       queries.map((query, index) => {
-        const searchOptions = {
-          ...options,
-          stateFile: options.stateFile 
+        let stateFile: string | undefined;
+        try {
+          stateFile = options.stateFile
             ? `${options.stateFile}-${index}`
-            : `./browser-state-${index}.json`,
+            : defaultStateFile(`browser-state-${index}.json`);
+        } catch (e) {
+          logger.warn(`[MultiSearch] Browser state directory unavailable, browser state will not be used: ${e}`);
+        }
+        const searchOptions: SearchOptions = {
+          ...options,
+          stateFile,
         };
         
         logger.info(`[MultiSearch] Starting search #${index + 1} for query: "${query}"`);
