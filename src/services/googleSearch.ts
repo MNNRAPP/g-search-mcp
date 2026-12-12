@@ -4,6 +4,64 @@ import { logger } from "../utils/logger.js";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
+import * as crypto from "crypto";
+
+const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
+
+/**
+ * Read a state file without following a symlink at its final path component.
+ * Returns undefined if the file is missing, is a symlink, or is not a regular file.
+ */
+function readStateFile(file: string): string | undefined {
+  let fd: number;
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | O_NOFOLLOW);
+  } catch {
+    return undefined;
+  }
+  try {
+    if (!fs.fstatSync(fd).isFile()) {
+      return undefined;
+    }
+    return fs.readFileSync(fd, "utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * Replace a state file without writing through whatever currently sits at its path.
+ * The data goes into a newly created file (O_EXCL, O_NOFOLLOW) that is then renamed
+ * over the target, so a symlink or hard link at the target is replaced, never followed.
+ */
+function writeStateFile(file: string, data: string): void {
+  const tmp = path.join(
+    path.dirname(file),
+    `.${path.basename(file)}.${process.pid}.${crypto.randomBytes(8).toString("hex")}.tmp`
+  );
+  const fd = fs.openSync(
+    tmp,
+    fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | O_NOFOLLOW,
+    0o600
+  );
+  let closed = false;
+  try {
+    fs.writeFileSync(fd, data, "utf8");
+    fs.closeSync(fd);
+    closed = true;
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    if (!closed) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+    try {
+      fs.unlinkSync(tmp);
+    } catch {}
+    throw error;
+  }
+}
 
 // Fingerprint configuration interface
 interface FingerprintConfig {
@@ -123,22 +181,30 @@ export async function googleSearch(
   logger.info("[GoogleSearch] Initializing browser...");
 
   // Check if state file exists
-  let storageState: string | undefined = undefined;
+  let storageState: BrowserContextOptions["storageState"] = undefined;
   let savedState: SavedState = {};
 
   // Fingerprint file path
   const fingerprintFile = stateFile.replace(".json", "-fingerprint.json");
 
-  if (fs.existsSync(stateFile)) {
+  const stateData = readStateFile(stateFile);
+  if (stateData !== undefined) {
+    try {
+      storageState = JSON.parse(stateData);
+    } catch (e) {
+      logger.warn("[GoogleSearch] Cannot parse browser state file, will create new browser session");
+    }
+  }
+
+  if (storageState) {
     logger.info(
       `[GoogleSearch] Found browser state file, will use saved browser state to avoid bot detection`
     );
-    storageState = stateFile;
 
     // Try to load saved fingerprint configuration
-    if (fs.existsSync(fingerprintFile)) {
+    const fingerprintData = readStateFile(fingerprintFile);
+    if (fingerprintData !== undefined) {
       try {
-        const fingerprintData = fs.readFileSync(fingerprintFile, "utf8");
         savedState = JSON.parse(fingerprintData);
         logger.info("[GoogleSearch] Loaded saved browser fingerprint configuration");
       } catch (e) {
@@ -908,16 +974,15 @@ export async function googleSearch(
           }
 
           // Save state
-          await context.storageState({ path: stateFile });
+          writeStateFile(
+            stateFile,
+            JSON.stringify(await context.storageState(), null, 2)
+          );
           logger.info("[GoogleSearch] Browser state saved successfully!");
 
           // Save fingerprint config
           try {
-            fs.writeFileSync(
-              fingerprintFile,
-              JSON.stringify(savedState, null, 2),
-              "utf8"
-            );
+            writeStateFile(fingerprintFile, JSON.stringify(savedState, null, 2));
             logger.info(`[GoogleSearch] Fingerprint configuration saved`);
           } catch (fingerprintError) {
             logger.error(`[GoogleSearch] Error saving fingerprint configuration: ${fingerprintError}`);
@@ -953,15 +1018,14 @@ export async function googleSearch(
           if (!fs.existsSync(stateDir)) {
             fs.mkdirSync(stateDir, { recursive: true });
           }
-          await context.storageState({ path: stateFile });
+          writeStateFile(
+            stateFile,
+            JSON.stringify(await context.storageState(), null, 2)
+          );
 
           // Save fingerprint config
           try {
-            fs.writeFileSync(
-              fingerprintFile,
-              JSON.stringify(savedState, null, 2),
-              "utf8"
-            );
+            writeStateFile(fingerprintFile, JSON.stringify(savedState, null, 2));
             logger.info(`[GoogleSearch] Fingerprint configuration saved after error`);
           } catch (fingerprintError) {
             logger.error(`[GoogleSearch] Error saving fingerprint configuration: ${fingerprintError}`);
