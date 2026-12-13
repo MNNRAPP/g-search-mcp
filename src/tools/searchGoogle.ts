@@ -32,7 +32,7 @@ export const searchGoogleTool = {
       noSaveState: {
         type: "boolean",
         description:
-          "Whether to avoid saving browser state (default: false)",
+          "Whether to avoid saving browser state, which includes session cookies (default: true). Set to false to keep the session in owner-only files for later searches",
       },
       locale: {
         type: "string",
@@ -63,7 +63,7 @@ export async function searchGoogle(args: any) {
   const options: SearchOptions = {
     limit: Number(args?.limit) || 10,
     timeout: Number(args?.timeout) || 60000,
-    noSaveState: args?.noSaveState === true,
+    noSaveState: args?.noSaveState !== false,
     locale: String(args?.locale || "en-US"),
     debug: args?.debug !== undefined ? args?.debug : isDebugMode // Use tool param if provided, otherwise use command line flag
   };

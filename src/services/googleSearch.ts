@@ -98,6 +98,48 @@ function getHostMachineConfig(userLocale?: string): FingerprintConfig {
 }
 
 /**
+ * Write a file that only the current user can read. The data goes to a fresh
+ * temporary file created with mode 0600 and is then renamed over the target,
+ * so an existing file's wider permissions or a symlink at the target path are
+ * never reused.
+ */
+function writePrivateFile(filePath: string, data: string): void {
+  const dir = path.dirname(filePath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  const tempPath = path.join(
+    dir,
+    `.${path.basename(filePath)}.${process.pid}.${Date.now()}.${Math.random()
+      .toString(36)
+      .slice(2)}.tmp`
+  );
+  const fd = fs.openSync(
+    tempPath,
+    fs.constants.O_WRONLY |
+      fs.constants.O_CREAT |
+      fs.constants.O_EXCL |
+      (fs.constants.O_NOFOLLOW ?? 0),
+    0o600
+  );
+  try {
+    fs.fchmodSync(fd, 0o600);
+    fs.writeFileSync(fd, data, "utf8");
+  } catch (error) {
+    fs.closeSync(fd);
+    fs.rmSync(tempPath, { force: true });
+    throw error;
+  }
+  fs.closeSync(fd);
+  try {
+    fs.renameSync(tempPath, filePath);
+  } catch (error) {
+    fs.rmSync(tempPath, { force: true });
+    throw error;
+  }
+}
+
+/**
  * Perform Google search and return results
  * @param query Search keyword
  * @param options Search options
@@ -113,7 +155,8 @@ export async function googleSearch(
     limit = 10,
     timeout = 60000,
     stateFile = "./browser-state.json",
-    noSaveState = false,
+    // Saved state holds the session's cookies, so persisting it is opt-in
+    noSaveState = true,
     locale = "en-US", // Default to English
   } = options;
 
@@ -901,22 +944,15 @@ export async function googleSearch(
         if (!noSaveState) {
           logger.info(`[GoogleSearch] Saving browser state...`);
 
-          // Ensure directory exists
-          const stateDir = path.dirname(stateFile);
-          if (!fs.existsSync(stateDir)) {
-            fs.mkdirSync(stateDir, { recursive: true });
-          }
-
-          // Save state
-          await context.storageState({ path: stateFile });
+          const state = await context.storageState();
+          writePrivateFile(stateFile, JSON.stringify(state, null, 2));
           logger.info("[GoogleSearch] Browser state saved successfully!");
 
           // Save fingerprint config
           try {
-            fs.writeFileSync(
+            writePrivateFile(
               fingerprintFile,
-              JSON.stringify(savedState, null, 2),
-              "utf8"
+              JSON.stringify(savedState, null, 2)
             );
             logger.info(`[GoogleSearch] Fingerprint configuration saved`);
           } catch (fingerprintError) {
@@ -949,18 +985,14 @@ export async function googleSearch(
         // Try to save browser state even if error occurs
         if (!noSaveState) {
           logger.info(`[GoogleSearch] Saving browser state after error...`);
-          const stateDir = path.dirname(stateFile);
-          if (!fs.existsSync(stateDir)) {
-            fs.mkdirSync(stateDir, { recursive: true });
-          }
-          await context.storageState({ path: stateFile });
+          const state = await context.storageState();
+          writePrivateFile(stateFile, JSON.stringify(state, null, 2));
 
           // Save fingerprint config
           try {
-            fs.writeFileSync(
+            writePrivateFile(
               fingerprintFile,
-              JSON.stringify(savedState, null, 2),
-              "utf8"
+              JSON.stringify(savedState, null, 2)
             );
             logger.info(`[GoogleSearch] Fingerprint configuration saved after error`);
           } catch (fingerprintError) {
